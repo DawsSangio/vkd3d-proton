@@ -2378,6 +2378,14 @@ struct d3d12_graphics_pipeline_state
         uint32_t spec_data_viewport_mapping;
         uint32_t default_mask;
         bool dynamic_mask;
+
+        /* Fallback for view instancing configurations which cannot be expressed with
+         * plain Vulkan multiview (e.g. several views rendering to the same array layer
+         * with different viewports). Each draw is replayed once per view, and the shaders
+         * receive ViewID and layer through a spec constant. view_mask is 0 in this mode. */
+        bool replay;
+        uint32_t replay_view_count;
+        uint32_t replay_words[D3D12_MAX_VIEW_INSTANCE_COUNT];
     } multiview;
 
     bool disable_optimization;
@@ -2531,6 +2539,8 @@ struct vkd3d_pipeline_key
     VkFormat dsv_format;
     VkSampleCountFlagBits rasterization_samples;
     uint32_t view_mask;
+    /* Index into multiview.replay_words when view instancing is replayed. */
+    uint32_t replay_view;
 
     bool dynamic_topology;
 };
@@ -2891,6 +2901,8 @@ struct vkd3d_dynamic_state
     VkRect2D scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     VkSampleCountFlagBits rasterization_samples;
     uint32_t view_mask;
+    /* Current view being replayed for pipelines using multiview.replay. */
+    uint32_t replay_view;
 
     float blend_constants[4];
 

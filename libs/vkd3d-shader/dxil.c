@@ -1414,9 +1414,18 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
                 return VKD3D_ERROR_NOT_IMPLEMENTED;
             }
 
-            /* Set a dummy meta descriptor so that dxil-spirv doesn't assert. */
-            dxil_spv_converter_set_meta_descriptor(converter, DXIL_SPV_META_DESCRIPTOR_DYNAMIC_VIEW_INSTANCING_OFFSETS,
-                    DXIL_SPV_META_DESCRIPTOR_KIND_UBO_CONTAINING_CONSTANT, 0, 0);
+            if (compiler_args->multiview.replay)
+            {
+                /* ViewID and layer are baked into a spec constant, one pipeline variant per view. */
+                dxil_spv_converter_set_meta_descriptor(converter, DXIL_SPV_META_DESCRIPTOR_DYNAMIC_VIEW_INSTANCING_OFFSETS,
+                        DXIL_SPV_META_DESCRIPTOR_KIND_SPEC_CONSTANT, 0, VKD3D_SHADER_VIEW_REPLAY_WORD_SPEC_CONSTANT);
+            }
+            else
+            {
+                /* Set a dummy meta descriptor so that dxil-spirv doesn't assert. */
+                dxil_spv_converter_set_meta_descriptor(converter, DXIL_SPV_META_DESCRIPTOR_DYNAMIC_VIEW_INSTANCING_OFFSETS,
+                        DXIL_SPV_META_DESCRIPTOR_KIND_UBO_CONTAINING_CONSTANT, 0, 0);
+            }
         }
     }
 
@@ -1640,7 +1649,7 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
         /* For now, we cannot support view instancing with fallback paths, but that's not a dxil-spirv issue,
          * but rather a vkd3d-proton issue. */
         dxil_spv_bool compatible = DXIL_SPV_FALSE;
-        if (compiler_args && compiler_args->multiview.enable &&
+        if (compiler_args && compiler_args->multiview.enable && !compiler_args->multiview.replay &&
             (dxil_spv_converter_is_multiview_compatible(converter, &compatible) != DXIL_SPV_SUCCESS ||
             compatible == DXIL_SPV_FALSE))
         {

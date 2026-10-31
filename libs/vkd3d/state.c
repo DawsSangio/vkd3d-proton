@@ -3158,10 +3158,12 @@ static void d3d12_pipeline_state_init_compile_arguments(struct d3d12_pipeline_st
         compile_arguments->output_swizzle_count = state->graphics.rt_count;
     }
 
-    if (stage != VK_SHADER_STAGE_COMPUTE_BIT && state->graphics.multiview.view_mask)
+    if (stage != VK_SHADER_STAGE_COMPUTE_BIT &&
+            (state->graphics.multiview.view_mask || state->graphics.multiview.replay))
     {
         VkShaderStageFlags active_pre_raster = state->graphics.stage_flags & ~VK_SHADER_STAGE_FRAGMENT_BIT;
-        compile_arguments->multiview.enable = state->graphics.multiview.view_mask != 0;
+        compile_arguments->multiview.enable = true;
+        compile_arguments->multiview.replay = state->graphics.multiview.replay;
         /* Only last pre-raster stage needs to "support" multiview properly.
          * Other stages can query ViewID. */
         compile_arguments->multiview.last_pre_rasterization =
@@ -5039,6 +5041,28 @@ static bool d3d12_pipeline_state_validate_gs_input_toplogy(struct d3d12_pipeline
     }
 }
 
+static void d3d12_graphics_pipeline_state_init_replay_spec_info(
+        const struct d3d12_graphics_pipeline_state *graphics,
+        struct vkd3d_shader_spec_info *info, uint32_t replay_view)
+{
+    info->spec_info.pData = info->generic_u32;
+    info->spec_info.dataSize = 2 * sizeof(uint32_t);
+    info->spec_info.pMapEntries = info->map_entries;
+    info->spec_info.mapEntryCount = 2;
+
+    info->map_entries[0].constantID = VKD3D_SHADER_VIEW_REPLAY_WORD_SPEC_CONSTANT;
+    info->map_entries[0].offset = 0;
+    info->map_entries[0].size = sizeof(uint32_t);
+    info->map_entries[1].constantID = VKD3D_SHADER_VIEW_ID_TO_VIEWPORT_SPEC_CONSTANT;
+    info->map_entries[1].offset = sizeof(uint32_t);
+    info->map_entries[1].size = sizeof(uint32_t);
+
+    if (replay_view >= graphics->multiview.replay_view_count)
+        replay_view = 0;
+    info->generic_u32[0] = graphics->multiview.replay_words[replay_view];
+    info->generic_u32[1] = graphics->multiview.spec_data_viewport_mapping;
+}
+
 static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_state *state,
         struct d3d12_device *device)
 {
@@ -5073,6 +5097,14 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
                     &graphics->spec_info[i],
                     graphics->code[i].meta.hash);
             graphics->stages[i].pSpecializationInfo = &graphics->spec_info[i].spec_info;
+        }
+        else if (graphics->multiview.replay)
+        {
+            /* Default pipeline renders the first view. Variants for other views
+             * patch the replay word in d3d12_pipeline_state_create_pipeline_variant(). */
+            struct vkd3d_shader_spec_info *info = &graphics->spec_info[i];
+            d3d12_graphics_pipeline_state_init_replay_spec_info(graphics, info, 0);
+            graphics->stages[i].pSpecializationInfo = &info->spec_info;
         }
         else if (graphics->multiview.view_mask)
         {
@@ -5347,6 +5379,40 @@ static bool d3d12_graphics_pipeline_state_needs_noop_fs(
             device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV;
 }
 
+static bool d3d12_pipeline_state_force_view_instancing_replay(void)
+{
+    static int forced = -1;
+    char env[16];
+
+    if (forced < 0)
+        forced = vkd3d_get_env_var("VKD3D_VIEW_INSTANCING_REPLAY", env, sizeof(env)) && env[0] == '1';
+    return forced > 0;
+}
+
+static void d3d12_pipeline_state_init_view_instancing_replay(struct d3d12_graphics_pipeline_state *graphics,
+        const struct d3d12_pipeline_state_desc *desc)
+{
+    unsigned int i;
+
+    /* Plain multiview cannot express this configuration. Emulate it by replaying every draw
+     * once per view without VK multiview. Shaders get ViewID / layer through a spec constant
+     * and export Layer / ViewportIndex themselves. */
+    graphics->multiview.replay = true;
+    graphics->multiview.view_mask = 0;
+    graphics->multiview.spec_data_index_to_id_mapping = 0;
+    graphics->multiview.spec_data_viewport_mapping = 0;
+    graphics->multiview.replay_view_count = desc->view_instancing_desc.ViewInstanceCount;
+
+    for (i = 0; i < desc->view_instancing_desc.ViewInstanceCount; i++)
+    {
+        const D3D12_VIEW_INSTANCE_LOCATION *loc = &desc->view_instancing_desc.pViewInstanceLocations[i];
+        graphics->multiview.replay_words[i] = i | (loc->RenderTargetArrayIndex << 16);
+        graphics->multiview.spec_data_viewport_mapping |= loc->ViewportArrayIndex << (8 * i);
+    }
+
+    graphics->multiview.default_mask = (1u << desc->view_instancing_desc.ViewInstanceCount) - 1u;
+}
+
 static bool d3d12_pipeline_state_validate_view_instancing(struct d3d12_device *device,
         struct d3d12_graphics_pipeline_state *graphics, const struct d3d12_pipeline_state_desc *desc)
 {
@@ -5358,17 +5424,21 @@ static bool d3d12_pipeline_state_validate_view_instancing(struct d3d12_device *d
         FIXME_ONCE("View instance masking is supported in a naive way. Will fallback compile as required.\n");
     graphics->multiview.dynamic_mask =
             !!(desc->view_instancing_desc.Flags & D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING);
+    graphics->multiview.replay = false;
+
+    if (d3d12_pipeline_state_force_view_instancing_replay())
+        goto replay;
 
     if (desc->gs.BytecodeLength && !device->device_info.vulkan_1_1_features.multiviewGeometryShader)
     {
-        FIXME_ONCE("Multiview + geometry shader is used, but device does not support it.\n");
-        return false;
+        FIXME_ONCE("Multiview + geometry shader is used, but device does not support it. Replaying draws per view.\n");
+        goto replay;
     }
 
     if (desc->ds.BytecodeLength && !device->device_info.vulkan_1_1_features.multiviewTessellationShader)
     {
-        FIXME_ONCE("Multiview + tessellation is used, but device does not support it.\n");
-        return false;
+        FIXME_ONCE("Multiview + tessellation is used, but device does not support it. Replaying draws per view.\n");
+        goto replay;
     }
 
     for (i = 0; i < desc->view_instancing_desc.ViewInstanceCount; i++)
@@ -5377,23 +5447,18 @@ static bool d3d12_pipeline_state_validate_view_instancing(struct d3d12_device *d
 
         if (loc->RenderTargetArrayIndex >= limit)
         {
-            /* Only way this can work is exporting gl_Layer ourselves.
-             * This should never happen, but we could implement this by passing down a separate u32 and
-             * force draw instancing. */
-            FIXME("RenderTargetArrayIndex %u is out of range for supported min(16, multiviewCount) %u.\n",
+            FIXME_ONCE("RenderTargetArrayIndex %u is out of range for multiview (limit %u). Replaying draws per view.\n",
                     loc->RenderTargetArrayIndex, limit);
-            return false;
+            goto replay;
         }
 
         if (graphics->multiview.view_mask & (1u << loc->RenderTargetArrayIndex))
         {
-            /* Technically it's valid to instance multiple times to the same array layer,
-             * and just using different viewport indices to achieve the same effect.
-             * However, there is no good way to express this in plain Vulkan multiview,
-             * so we are kind of forced to implement draw instancing here. */
-            FIXME("The same RenderTargetArrayIndex %u is used for multiple ViewIDs. This is unsupported.\n",
+            /* Several views rendering to the same array layer (e.g. stereo with two viewports
+             * in one texture). Plain Vulkan multiview cannot express this. */
+            FIXME_ONCE("RenderTargetArrayIndex %u is used for multiple ViewIDs. Replaying draws per view.\n",
                     loc->RenderTargetArrayIndex);
-            return false;
+            goto replay;
         }
 
         graphics->multiview.view_mask |= 1u << loc->RenderTargetArrayIndex;
@@ -5411,6 +5476,10 @@ static bool d3d12_pipeline_state_validate_view_instancing(struct d3d12_device *d
 
     graphics->multiview.default_mask = (1u << desc->view_instancing_desc.ViewInstanceCount) - 1u;
 
+    return true;
+
+replay:
+    d3d12_pipeline_state_init_view_instancing_replay(graphics, desc);
     return true;
 }
 
@@ -5698,12 +5767,16 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
 
     if (desc->view_instancing_desc.ViewInstanceCount)
     {
-        /* TODO: This might be noped out if we have forced draw instancing. */
-        shader_param = &graphics->cached_desc.shader_parameters[graphics->cached_desc.shader_parameters_count++];
-        shader_param->name = VKD3D_SHADER_PARAMETER_NAME_VIEW_INDEX_TO_VIEW_ID;
-        shader_param->type = VKD3D_SHADER_PARAMETER_TYPE_SPECIALIZATION_CONSTANT;
-        shader_param->data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
-        shader_param->specialization_constant.id = VKD3D_SHADER_VIEW_INDEX_TO_VIEW_ID_SPEC_CONSTANT;
+        /* With replayed view instancing, ViewID does not come from ViewIndex,
+         * so leave the mapping out. dxil-spirv then takes the fallback path. */
+        if (!graphics->multiview.replay)
+        {
+            shader_param = &graphics->cached_desc.shader_parameters[graphics->cached_desc.shader_parameters_count++];
+            shader_param->name = VKD3D_SHADER_PARAMETER_NAME_VIEW_INDEX_TO_VIEW_ID;
+            shader_param->type = VKD3D_SHADER_PARAMETER_TYPE_SPECIALIZATION_CONSTANT;
+            shader_param->data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
+            shader_param->specialization_constant.id = VKD3D_SHADER_VIEW_INDEX_TO_VIEW_ID_SPEC_CONSTANT;
+        }
 
         if (graphics->multiview.spec_data_viewport_mapping != 0)
         {
@@ -6256,6 +6329,10 @@ static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state 
 
     /* If we have dynamic view mask, we may have to compile variants. */
     if (graphics->multiview.dynamic_mask)
+        state->pso_is_fully_dynamic = false;
+
+    /* Replayed view instancing needs one pipeline variant per view. */
+    if (graphics->multiview.replay && graphics->multiview.replay_view_count > 1)
         state->pso_is_fully_dynamic = false;
 
     if (!state->pso_is_fully_dynamic)
@@ -6841,6 +6918,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
     VkPipelineCreationFeedbackEXT feedbacks[VKD3D_MAX_SHADER_STAGES];
     struct vkd3d_fragment_output_pipeline_desc fragment_output_desc;
     VkPipelineShaderStageCreateInfo stages[VKD3D_MAX_SHADER_STAGES];
+    struct vkd3d_shader_spec_info replay_spec_info[VKD3D_MAX_SHADER_STAGES];
     VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
     struct vkd3d_vertex_input_pipeline_desc vertex_input_desc;
     VkPipelineTessellationStateCreateInfo tessellation_info;
@@ -6863,7 +6941,8 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
     *dynamic_state_flags = d3d12_graphics_pipeline_state_init_dynamic_state(state, &dynamic_create_info,
             dynamic_state_buffer, key);
 
-    if (!library_flags && graphics->library)
+    /* The pipeline library was compiled for the first replayed view only. */
+    if (!library_flags && graphics->library && !(key && key->replay_view))
     {
         if (d3d12_pipeline_state_link_pipeline_variant(state, key, dsv_format,
                 vk_cache, *dynamic_state_flags, &vk_pipeline) == VK_SUCCESS)
@@ -6993,6 +7072,17 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
         }
 
         rwlock_unlock_read(&state->lock);
+
+        if (graphics->multiview.replay && key->replay_view)
+        {
+            /* Each replayed view gets its own ViewID / layer through spec constants. */
+            for (i = 0; i < graphics->stage_count; i++)
+            {
+                d3d12_graphics_pipeline_state_init_replay_spec_info(graphics, &replay_spec_info[i], key->replay_view);
+                stages[i].pSpecializationInfo = &replay_spec_info[i].spec_info;
+            }
+            pipeline_desc.pStages = stages;
+        }
     }
 
     /* If we're using identifiers, set the appropriate flag. */
@@ -7075,6 +7165,15 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
 
         /* Internal modules are known to be non-null now. */
         pipeline_desc.pStages = state->graphics.stages;
+
+        if (key && graphics->multiview.replay && key->replay_view)
+        {
+            /* Keep the per-view spec constants of replayed view instancing. */
+            memcpy(stages, graphics->stages, graphics->stage_count * sizeof(stages[0]));
+            for (i = 0; i < graphics->stage_count; i++)
+                stages[i].pSpecializationInfo = &replay_spec_info[i].spec_info;
+            pipeline_desc.pStages = stages;
+        }
 
         cookie = vkd3d_queue_timeline_trace_register_pso_compile(&device->queue_timeline_trace);
         vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, vk_cache, 1, &pipeline_desc, NULL, &vk_pipeline));
@@ -7166,6 +7265,10 @@ VkPipeline d3d12_pipeline_state_get_pipeline(struct d3d12_pipeline_state *state,
             return VK_NULL_HANDLE;
     }
 
+    /* Replayed view instancing: the base pipeline only covers the first view. */
+    if (state->graphics.multiview.replay && dyn_state->replay_view != 0)
+        return VK_NULL_HANDLE;
+
     /* We also need a fallback pipeline if view instance mask does not match. */
     if (state->graphics.multiview.view_mask &&
             state->graphics.multiview.dynamic_mask &&
@@ -7204,7 +7307,8 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
     }
 
     pipeline_key.dsv_format = dsv_format ? dsv_format->vk_format : VK_FORMAT_UNDEFINED;
-    pipeline_key.view_mask = graphics->multiview.dynamic_mask ? dyn_state->view_mask : 0;
+    pipeline_key.view_mask = graphics->multiview.dynamic_mask && !graphics->multiview.replay ? dyn_state->view_mask : 0;
+    pipeline_key.replay_view = graphics->multiview.replay ? dyn_state->replay_view : 0;
 
     if (!(graphics->pipeline_dynamic_states & VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES))
     {

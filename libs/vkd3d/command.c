@@ -9119,6 +9119,44 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
     return true;
 }
 
+/* Replayed view instancing: returns the mask of views a draw must be replayed for,
+ * or 0 if the bound pipeline does not use replay (draw once as usual). */
+static uint32_t d3d12_command_list_get_replay_view_mask(struct d3d12_command_list *list)
+{
+    const struct d3d12_graphics_pipeline_state *graphics;
+    uint32_t mask;
+
+    if (!list->state || !d3d12_pipeline_state_is_graphics(list->state))
+        return 0;
+
+    graphics = &list->state->graphics;
+    if (!graphics->multiview.replay)
+        return 0;
+
+    mask = graphics->multiview.dynamic_mask ? list->dynamic_state.view_mask : graphics->multiview.default_mask;
+    mask &= (1u << graphics->multiview.replay_view_count) - 1u;
+    return mask;
+}
+
+/* Selects the next view to replay from *mask. Returns false when no replay is needed. */
+static bool d3d12_command_list_next_replay_view(struct d3d12_command_list *list, uint32_t *mask)
+{
+    uint32_t view;
+
+    if (!*mask)
+        return false;
+
+    view = vkd3d_bitmask_iter32(mask);
+    if (list->dynamic_state.replay_view != view)
+    {
+        list->dynamic_state.replay_view = view;
+        /* Force the pipeline variant for this view to be looked up and bound. */
+        d3d12_command_list_invalidate_current_pipeline(list, false);
+    }
+
+    return true;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
         UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location,
         UINT start_instance_location)
@@ -9126,6 +9164,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_scratch_allocation scratch;
+    uint32_t replay_mask;
 
     TRACE("iface %p, vertex_count_per_instance %u, instance_count %u, "
             "start_vertex_location %u, start_instance_location %u.\n",
@@ -9146,19 +9185,25 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
             return;
     }
 
-    if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+    replay_mask = d3d12_command_list_get_replay_view_mask(list);
+    do
     {
-        WARN("Failed to begin render pass, ignoring draw call.\n");
-        return;
-    }
+        d3d12_command_list_next_replay_view(list, &replay_mask);
 
-    list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+        if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+        {
+            WARN("Failed to begin render pass, ignoring draw call.\n");
+            return;
+        }
 
-    if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, vertex_count_per_instance,
-                instance_count, start_vertex_location, start_instance_location));
-    else
-        VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+        list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+
+        if (!list->predication.fallback_enabled)
+            VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, vertex_count_per_instance,
+                    instance_count, start_vertex_location, start_instance_location));
+        else
+            VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+    } while (replay_mask);
 
     VKD3D_BREADCRUMB_AUX32(vertex_count_per_instance);
     VKD3D_BREADCRUMB_AUX32(instance_count);
@@ -9195,6 +9240,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_scratch_allocation scratch;
+    uint32_t replay_mask;
 
     TRACE("iface %p, index_count_per_instance %u, instance_count %u, start_vertex_location %u, "
             "base_vertex_location %d, start_instance_location %u.\n",
@@ -9219,21 +9265,27 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
             return;
     }
 
-    if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+    replay_mask = d3d12_command_list_get_replay_view_mask(list);
+    do
     {
-        WARN("Failed to begin render pass, ignoring draw call.\n");
-        return;
-    }
+        d3d12_command_list_next_replay_view(list, &replay_mask);
 
-    list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+        if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+        {
+            WARN("Failed to begin render pass, ignoring draw call.\n");
+            return;
+        }
 
-    d3d12_command_list_check_index_buffer_strip_cut_value(list);
+        list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
-    if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDrawIndexed(list->cmd.vk_command_buffer, index_count_per_instance,
-                instance_count, start_vertex_location, base_vertex_location, start_instance_location));
-    else
-        VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+        d3d12_command_list_check_index_buffer_strip_cut_value(list);
+
+        if (!list->predication.fallback_enabled)
+            VK_CALL(vkCmdDrawIndexed(list->cmd.vk_command_buffer, index_count_per_instance,
+                    instance_count, start_vertex_location, base_vertex_location, start_instance_location));
+        else
+            VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+    } while (replay_mask);
 
     VKD3D_BREADCRUMB_AUX32(index_count_per_instance);
     VKD3D_BREADCRUMB_AUX32(instance_count);
@@ -18581,6 +18633,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     const D3D12_INDIRECT_ARGUMENT_DESC *last_arg_desc;
     struct vkd3d_scratch_allocation scratch;
     uint32_t unrolled_stride;
+    uint32_t replay_mask;
     unsigned int i;
 
     TRACE("iface %p, command_signature %p, max_command_count %u, arg_buffer %p, "
@@ -18614,10 +18667,18 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
 
     if (sig_impl->requires_state_template)
     {
-        d3d12_command_list_execute_indirect_state_template_dgc(list, sig_impl,
-                max_command_count,
-                arg_impl, arg_buffer_offset,
-                count_impl, count_buffer_offset, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
+        /* Replayed view instancing: execute the whole indirect call once per view.
+         * The batched DGC path snapshots dynamic_state, so the selected view is preserved. */
+        replay_mask = sig_impl->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE ?
+                d3d12_command_list_get_replay_view_mask(list) : 0;
+        do
+        {
+            d3d12_command_list_next_replay_view(list, &replay_mask);
+            d3d12_command_list_execute_indirect_state_template_dgc(list, sig_impl,
+                    max_command_count,
+                    arg_impl, arg_buffer_offset,
+                    count_impl, count_buffer_offset, VKD3D_DGC_MODE_APPLICATION_CALL, 0, 0);
+        } while (replay_mask);
         VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT_TEMPLATE);
         return;
     }
@@ -18701,71 +18762,89 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     switch (last_arg_desc->Type)
     {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
-            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+            replay_mask = d3d12_command_list_get_replay_view_mask(list);
+            do
             {
-                WARN("Failed to begin render pass, ignoring draw.\n");
-                break;
-            }
+                d3d12_command_list_next_replay_view(list, &replay_mask);
 
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
-            }
+                if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+                {
+                    WARN("Failed to begin render pass, ignoring draw.\n");
+                    break;
+                }
+
+                if (count_buffer || list->predication.fallback_enabled)
+                {
+                    VK_CALL(vkCmdDrawIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                            arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+                            max_command_count, signature_desc->ByteStride));
+                }
+                else
+                {
+                    VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                            arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
+                }
+            } while (replay_mask);
             break;
 
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
             if (!d3d12_command_list_update_index_buffer(list))
                 break;
 
-            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+            replay_mask = d3d12_command_list_get_replay_view_mask(list);
+            do
             {
-                WARN("Failed to begin render pass, ignoring draw.\n");
-                break;
-            }
+                d3d12_command_list_next_replay_view(list, &replay_mask);
 
-            d3d12_command_list_check_index_buffer_strip_cut_value(list);
+                if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
+                {
+                    WARN("Failed to begin render pass, ignoring draw.\n");
+                    break;
+                }
 
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawIndexedIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
-            }
+                d3d12_command_list_check_index_buffer_strip_cut_value(list);
+
+                if (count_buffer || list->predication.fallback_enabled)
+                {
+                    VK_CALL(vkCmdDrawIndexedIndirectCount(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                            arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+                            max_command_count, signature_desc->ByteStride));
+                }
+                else
+                {
+                    VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                            arg_buffer_offset + arg_impl->mem.offset, max_command_count, signature_desc->ByteStride));
+                }
+            } while (replay_mask);
             break;
 
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-            if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
+            replay_mask = d3d12_command_list_get_replay_view_mask(list);
+            do
             {
-                WARN("Failed to begin render pass, ignoring draw.\n");
-                break;
-            }
+                d3d12_command_list_next_replay_view(list, &replay_mask);
 
-            if (count_buffer || list->predication.fallback_enabled)
-            {
-                VK_CALL(vkCmdDrawMeshTasksIndirectCountEXT(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
-                        arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
-            else
-            {
-                /* Not very useful to do MDI without state change with mesh shaders, but ...
-                 * Has to work. */
-                VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer,
-                        scratch.buffer, scratch.offset,
-                        max_command_count, signature_desc->ByteStride));
-            }
+                if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
+                {
+                    WARN("Failed to begin render pass, ignoring draw.\n");
+                    break;
+                }
+
+                if (count_buffer || list->predication.fallback_enabled)
+                {
+                    VK_CALL(vkCmdDrawMeshTasksIndirectCountEXT(list->cmd.vk_command_buffer, arg_impl->res.vk_buffer,
+                            arg_buffer_offset + arg_impl->mem.offset, scratch.buffer, scratch.offset,
+                            max_command_count, signature_desc->ByteStride));
+                }
+                else
+                {
+                    /* Not very useful to do MDI without state change with mesh shaders, but ...
+                     * Has to work. */
+                    VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer,
+                            scratch.buffer, scratch.offset,
+                            max_command_count, signature_desc->ByteStride));
+                }
+            } while (replay_mask);
             break;
 
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
@@ -22070,6 +22149,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     struct vkd3d_scratch_allocation scratch;
+    uint32_t replay_mask;
 
     TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
 
@@ -22086,18 +22166,24 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list
             return;
     }
 
-    if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
+    replay_mask = d3d12_command_list_get_replay_view_mask(list);
+    do
     {
-        WARN("Failed to begin render pass, ignoring draw call.\n");
-        return;
-    }
+        d3d12_command_list_next_replay_view(list, &replay_mask);
 
-    list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+        if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS))
+        {
+            WARN("Failed to begin render pass, ignoring draw call.\n");
+            return;
+        }
 
-    if (!list->predication.fallback_enabled)
-        VK_CALL(vkCmdDrawMeshTasksEXT(list->cmd.vk_command_buffer, x, y, z));
-    else
-        VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+        list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+
+        if (!list->predication.fallback_enabled)
+            VK_CALL(vkCmdDrawMeshTasksEXT(list->cmd.vk_command_buffer, x, y, z));
+        else
+            VK_CALL(vkCmdDrawMeshTasksIndirectEXT(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+    } while (replay_mask);
 }
 
 static bool d3d12_barrier_invalidates_indirect_arguments(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access)
